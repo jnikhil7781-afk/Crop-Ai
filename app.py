@@ -3,6 +3,7 @@ from flask_sqlalchemy import SQLAlchemy
 import os
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "agripredicts")
@@ -29,6 +30,11 @@ if not database_uri:
     database_uri = "sqlite:////tmp/crop-ai-users.db" if os.environ.get("VERCEL") else "sqlite:///users.db"
 app.config['SQLALCHEMY_DATABASE_URI'] = database_uri
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = os.environ.get(
+    "UPLOAD_FOLDER",
+    "/tmp/crop-ai-uploads" if os.environ.get("VERCEL") else os.path.abspath("uploads"),
+)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
 db = SQLAlchemy(app)
 
 # ---------------- MODELS ----------------
@@ -222,8 +228,16 @@ def predict():
     if not file or file.filename == "":
         return redirect("/upload")
 
-    os.makedirs("uploads", exist_ok=True)
-    file.save(os.path.join("uploads", file.filename))
+    filename = secure_filename(file.filename)
+    if not filename or "." not in filename:
+        return render_template("error.html", message="Please upload a valid PNG, JPG, or JPEG image"), 400
+    if filename.rsplit(".", 1)[1].lower() not in {"png", "jpg", "jpeg"}:
+        return render_template("error.html", message="Please upload a PNG, JPG, or JPEG image"), 400
+
+    # Vercel's deployment directory is read-only; write uploads only to /tmp.
+    upload_folder = app.config["UPLOAD_FOLDER"]
+    os.makedirs(upload_folder, exist_ok=True)
+    file.save(os.path.join(upload_folder, filename))
 
     disease = "Leafsmut"
     confidence = 98.5
@@ -232,12 +246,12 @@ def predict():
         user_email=session["user"],
         disease=disease,
         confidence=confidence,
-        image=file.filename,
+        image=filename,
         date=datetime.now().strftime("%d-%m-%Y %H:%M")
     ))
     db.session.commit()
 
-    session["result"] = {"disease": disease, "confidence": confidence, "image": file.filename}
+    session["result"] = {"disease": disease, "confidence": confidence, "image": filename}
 
     return redirect("/result")
 
@@ -299,7 +313,7 @@ def submit_feedback():
 # ---------------- FILE ----------------
 @app.route("/uploads/<filename>")
 def uploaded_file(filename):
-    return send_from_directory("uploads", filename)
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 # ---------------- RUN ----------------
 if __name__ == "__main__":
