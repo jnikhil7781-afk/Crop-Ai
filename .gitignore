@@ -1,0 +1,9 @@
+uploads/
+dataset/
+model/
+*.h5
+instance/*.db
+__pycache__/
+*.py[cod]
+.venv/
+venv/
