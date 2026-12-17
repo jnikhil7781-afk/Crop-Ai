@@ -1,0 +1,5 @@
+# Install separately from the lightweight Vercel runtime:
+# python -m pip install -r requirements-train.txt
+tensorflow-cpu>=2.16,<2.19
+scikit-learn>=1.4,<2.0
+Pillow>=10,<12

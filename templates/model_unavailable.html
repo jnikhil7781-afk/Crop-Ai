@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Classifier not installed · Crop AI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <style>
+    .notice { max-width: 620px; margin: 10vh auto; padding: 2rem; background: #fff; border-radius: 14px; box-shadow: 0 8px 28px #173b221a; text-align: center; }
+    .notice h1 { color: #236b3b; }
+    .notice p { line-height: 1.6; }
+    .notice a { display: inline-block; margin-top: 1rem; padding: .8rem 1.2rem; border-radius: 8px; background: #2ecc71; color: white; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="notice">
+    <h1>Classifier not ready yet</h1>
+    <p>{{ message }}</p>
+    <p>No disease result will be guessed or shown until a trained model and its class labels are deployed.</p>
+    <a href="/upload">Back to upload</a>
+  </main>
+</body>
+</html>

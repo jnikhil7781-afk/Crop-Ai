@@ -2,6 +2,9 @@ from flask import Flask, render_template, request, redirect, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 import os
 import secrets
+import json
+from functools import lru_cache
+from pathlib import Path
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -71,6 +74,33 @@ def start_anonymous_session():
 
 def current_visitor_id():
     return session.get("visitor_id", "guest")
+
+
+class ModelUnavailable(Exception):
+    """The trained TFLite model or its matching class labels are missing."""
+
+
+@lru_cache(maxsize=1)
+def load_classifier():
+    model_dir = Path(__file__).resolve().parent / "model"
+    model_path = Path(os.environ.get("MODEL_PATH", model_dir / "crop_model.tflite"))
+    labels_path = Path(os.environ.get("MODEL_LABELS_PATH", model_dir / "class_names.json"))
+    if not model_path.is_file() or not labels_path.is_file():
+        raise ModelUnavailable("A trained classifier has not been installed yet.")
+
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+        labels = json.loads(labels_path.read_text(encoding="utf-8"))
+        interpreter = Interpreter(model_path=str(model_path))
+        interpreter.allocate_tensors()
+        input_details = interpreter.get_input_details()[0]
+        output_details = interpreter.get_output_details()[0]
+    except Exception as exc:
+        raise ModelUnavailable(f"The classifier could not be loaded: {exc}") from exc
+
+    if not isinstance(labels, list) or len(labels) != output_details["shape"][-1]:
+        raise ModelUnavailable("Model labels do not match the trained model outputs.")
+    return interpreter, input_details, output_details, labels
 
 # ---------------- TRANSLATIONS ----------------
 translations = {
@@ -158,13 +188,40 @@ def predict():
     if filename.rsplit(".", 1)[1].lower() not in {"png", "jpg", "jpeg"}:
         return render_template("error.html", message="Please upload a PNG, JPG, or JPEG image"), 400
 
+    try:
+        interpreter, input_details, output_details, class_names = load_classifier()
+    except ModelUnavailable as exc:
+        return render_template("model_unavailable.html", message=str(exc)), 503
+
+    try:
+        import numpy as np
+        from PIL import Image, UnidentifiedImageError
+
+        image = Image.open(file.stream).convert("RGB").resize((224, 224))
+        pixels = np.asarray(image, dtype=np.float32)
+        input_tensor = np.expand_dims(pixels, axis=0).astype(input_details["dtype"])
+        interpreter.set_tensor(input_details["index"], input_tensor)
+        interpreter.invoke()
+        scores = interpreter.get_tensor(output_details["index"])[0]
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return render_template(
+            "error.html", message="The selected file could not be read as an image. Please try another JPG or PNG."
+        ), 400
+    except Exception:
+        app.logger.exception("Classifier inference failed")
+        return render_template(
+            "error.html", message="The classifier could not process this image. Please try another image."
+        ), 500
+
+    best_index = int(np.argmax(scores))
+    disease = class_names[best_index]
+    confidence = round(float(scores[best_index]) * 100, 2)
+
     # Vercel's deployment directory is read-only; write uploads only to /tmp.
     upload_folder = app.config["UPLOAD_FOLDER"]
     os.makedirs(upload_folder, exist_ok=True)
+    file.stream.seek(0)
     file.save(os.path.join(upload_folder, filename))
-
-    disease = "Leafsmut"
-    confidence = 98.5
 
     db.session.add(Prediction(
         user_email=current_visitor_id(),
@@ -176,7 +233,6 @@ def predict():
     db.session.commit()
 
     session["result"] = {"disease": disease, "confidence": confidence, "image": filename}
-
     return redirect("/result")
 
 # ---------------- RESULT ----------------
