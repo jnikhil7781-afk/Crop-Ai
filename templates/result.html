@@ -106,9 +106,13 @@ h2{
         </div>
 
         <!-- 🔥 CONFIDENCE -->
+        {% if ai_note %}
+        <div class="confidence">{{ ai_note }}</div>
+        {% elif confidence is not none %}
         <div class="confidence">
             {{ text.confidence }} : {{ confidence }}%
         </div>
+        {% endif %}
 
         <!-- 🔥 SOLUTION -->
         <div class="solution">
@@ -117,7 +121,10 @@ h2{
 
             <ul>
 
-            {% if disease == "Bacterialblight" %}
+            {% if ai_note %}
+                <li>AI vision results can be wrong. Confirm the crop and symptoms with a local agricultural extension officer before acting.</li>
+
+            {% elif disease == "Bacterialblight" %}
 
                 {% if session.get('lang') == 'te' %}
                     <li>సంఖ్యాబాధిత ఆకులను వెంటనే తొలగించండి</li>

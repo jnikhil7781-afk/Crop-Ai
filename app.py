@@ -3,6 +3,9 @@ from flask_sqlalchemy import SQLAlchemy
 import os
 import secrets
 import json
+import base64
+import urllib.request
+import urllib.error
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime
@@ -102,6 +105,71 @@ def load_classifier():
         raise ModelUnavailable("Model labels do not match the trained model outputs.")
     return interpreter, input_details, output_details, labels
 
+
+def classify_with_openrouter(file):
+    """Ask a configured vision model for a cautious, image-based screening result."""
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    if not api_key:
+        raise ModelUnavailable("No trained classifier or vision API is configured.")
+
+    from PIL import Image, UnidentifiedImageError
+    from io import BytesIO
+
+    try:
+        image = Image.open(file.stream).convert("RGB")
+        image.thumbnail((1024, 1024))
+        image_buffer = BytesIO()
+        image.save(image_buffer, format="JPEG", quality=85, optimize=True)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError("The selected file could not be read as an image.") from exc
+
+    image_data = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+    prompt = (
+        "Inspect this plant-leaf photo for visible disease signs. Return ONLY valid JSON with "
+        "these string fields: condition, visual_signs, confidence_level. Use condition 'Unable to assess' "
+        "if the crop or symptoms cannot be identified reliably. Distinguish visual observation from "
+        "confirmed diagnosis; do not invent certainty or recommend pesticides. Mention image limitations."
+    )
+    payload = {
+        "model": os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"),
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}},
+        ]}],
+        "temperature": 0.1,
+        "max_tokens": 300,
+    }
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://crop-ai-disease-prediction.vercel.app",
+            "X-Title": "Crop AI Leaf Screening",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=55) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        content = result["choices"][0]["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        content = content.strip()
+        if content.startswith("```"):
+            content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        parsed = json.loads(content)
+        condition = str(parsed.get("condition", "Unable to assess")).strip()[:100]
+        signs = str(parsed.get("visual_signs", "No clear visual signs were returned.")).strip()[:500]
+        confidence = str(parsed.get("confidence_level", "uncertain")).strip()[:40]
+        if not condition:
+            condition = "Unable to assess"
+        return condition, signs, confidence
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        app.logger.warning("Vision provider request failed (%s)", type(exc).__name__)
+        raise RuntimeError("The image screening service could not return a usable result. Please try again later.") from exc
+
 # ---------------- TRANSLATIONS ----------------
 translations = {
     "en":{
@@ -188,34 +256,44 @@ def predict():
     if filename.rsplit(".", 1)[1].lower() not in {"png", "jpg", "jpeg"}:
         return render_template("error.html", message="Please upload a PNG, JPG, or JPEG image"), 400
 
+    ai_note = None
+    confidence = None
     try:
         interpreter, input_details, output_details, class_names = load_classifier()
     except ModelUnavailable as exc:
-        return render_template("model_unavailable.html", message=str(exc)), 503
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            return render_template("model_unavailable.html", message=str(exc)), 503
+        try:
+            disease, visual_signs, confidence_level = classify_with_openrouter(file)
+            ai_note = f"AI visual screening — {confidence_level} confidence. {visual_signs} This is not a confirmed diagnosis."
+        except ValueError as exc:
+            return render_template("error.html", message=str(exc)), 400
+        except RuntimeError as exc:
+            return render_template("error.html", message=str(exc)), 502
+    else:
+        try:
+            import numpy as np
+            from PIL import Image, UnidentifiedImageError
 
-    try:
-        import numpy as np
-        from PIL import Image, UnidentifiedImageError
+            image = Image.open(file.stream).convert("RGB").resize((224, 224))
+            pixels = np.asarray(image, dtype=np.float32)
+            input_tensor = np.expand_dims(pixels, axis=0).astype(input_details["dtype"])
+            interpreter.set_tensor(input_details["index"], input_tensor)
+            interpreter.invoke()
+            scores = interpreter.get_tensor(output_details["index"])[0]
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            return render_template(
+                "error.html", message="The selected file could not be read as an image. Please try another JPG or PNG."
+            ), 400
+        except Exception:
+            app.logger.exception("Classifier inference failed")
+            return render_template(
+                "error.html", message="The classifier could not process this image. Please try another image."
+            ), 500
 
-        image = Image.open(file.stream).convert("RGB").resize((224, 224))
-        pixels = np.asarray(image, dtype=np.float32)
-        input_tensor = np.expand_dims(pixels, axis=0).astype(input_details["dtype"])
-        interpreter.set_tensor(input_details["index"], input_tensor)
-        interpreter.invoke()
-        scores = interpreter.get_tensor(output_details["index"])[0]
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        return render_template(
-            "error.html", message="The selected file could not be read as an image. Please try another JPG or PNG."
-        ), 400
-    except Exception:
-        app.logger.exception("Classifier inference failed")
-        return render_template(
-            "error.html", message="The classifier could not process this image. Please try another image."
-        ), 500
-
-    best_index = int(np.argmax(scores))
-    disease = class_names[best_index]
-    confidence = round(float(scores[best_index]) * 100, 2)
+        best_index = int(np.argmax(scores))
+        disease = class_names[best_index]
+        confidence = round(float(scores[best_index]) * 100, 2)
 
     # Vercel's deployment directory is read-only; write uploads only to /tmp.
     upload_folder = app.config["UPLOAD_FOLDER"]
@@ -232,7 +310,7 @@ def predict():
     ))
     db.session.commit()
 
-    session["result"] = {"disease": disease, "confidence": confidence, "image": filename}
+    session["result"] = {"disease": disease, "confidence": confidence, "image": filename, "ai_note": ai_note}
     return redirect("/result")
 
 # ---------------- RESULT ----------------
@@ -250,6 +328,7 @@ def result():
         disease_name=disease_name,
         confidence=data["confidence"],
         image=data["image"],
+        ai_note=data.get("ai_note"),
         text=get_text()
     )
 
