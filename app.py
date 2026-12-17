@@ -1,11 +1,31 @@
 from flask import Flask, render_template, request, redirect, send_from_directory, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 import os
+import secrets
+import json
+from functools import lru_cache
+from pathlib import Path
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "agripredicts")
+
+class VercelPathMiddleware:
+    """Restore the requested URL path after Vercel's function rewrite."""
+    def __init__(self, application):
+        self.application = application
+
+    def __call__(self, environ, start_response):
+        from urllib.parse import parse_qs
+
+        original_path = parse_qs(environ.get("QUERY_STRING", "")).get("__vercel_path", [None])[0]
+        if original_path and original_path.startswith("/"):
+            environ["PATH_INFO"] = original_path
+        return self.application(environ, start_response)
+
+app.wsgi_app = VercelPathMiddleware(app.wsgi_app)
 
 # Vercel's filesystem is read-only except for /tmp. SQLite data stored there is
 # temporary; use a managed database for persistent production accounts.
@@ -14,6 +34,11 @@ if not database_uri:
     database_uri = "sqlite:////tmp/crop-ai-users.db" if os.environ.get("VERCEL") else "sqlite:///users.db"
 app.config['SQLALCHEMY_DATABASE_URI'] = database_uri
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = os.environ.get(
+    "UPLOAD_FOLDER",
+    "/tmp/crop-ai-uploads" if os.environ.get("VERCEL") else os.path.abspath("uploads"),
+)
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
 db = SQLAlchemy(app)
 
 # ---------------- MODELS ----------------
@@ -40,6 +65,42 @@ class Feedback(db.Model):
 
 with app.app_context():
     db.create_all()
+
+@app.before_request
+def start_anonymous_session():
+    # Give each browser a private, unguessable workspace without requiring login.
+    session.setdefault("visitor_id", secrets.token_urlsafe(24))
+
+
+def current_visitor_id():
+    return session.get("visitor_id", "guest")
+
+
+class ModelUnavailable(Exception):
+    """The trained TFLite model or its matching class labels are missing."""
+
+
+@lru_cache(maxsize=1)
+def load_classifier():
+    model_dir = Path(__file__).resolve().parent / "model"
+    model_path = Path(os.environ.get("MODEL_PATH", model_dir / "crop_model.tflite"))
+    labels_path = Path(os.environ.get("MODEL_LABELS_PATH", model_dir / "class_names.json"))
+    if not model_path.is_file() or not labels_path.is_file():
+        raise ModelUnavailable("A trained classifier has not been installed yet.")
+
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+        labels = json.loads(labels_path.read_text(encoding="utf-8"))
+        interpreter = Interpreter(model_path=str(model_path))
+        interpreter.allocate_tensors()
+        input_details = interpreter.get_input_details()[0]
+        output_details = interpreter.get_output_details()[0]
+    except Exception as exc:
+        raise ModelUnavailable(f"The classifier could not be loaded: {exc}") from exc
+
+    if not isinstance(labels, list) or len(labels) != output_details["shape"][-1]:
+        raise ModelUnavailable("Model labels do not match the trained model outputs.")
+    return interpreter, input_details, output_details, labels
 
 # ---------------- TRANSLATIONS ----------------
 translations = {
@@ -79,110 +140,29 @@ def get_text():
 # ---------------- HOME ----------------
 @app.route("/")
 def home():
-    return redirect("/login")
+    return redirect("/upload")
 
-# ---------------- LOGIN ----------------
-@app.route("/login")
-def login():
-    if "user" in session:
-        return redirect("/upload")
-    return render_template("login.html")
-
+# Compatibility routes now go straight into the app; no account is required.
+@app.route("/login", methods=["GET", "POST"])
 @app.route("/login_user", methods=["POST"])
-def login_user():
-    user = User.query.filter_by(email=request.form.get("email")).first()
-
-    if user and check_password_hash(user.password, request.form.get("password")):
-        session["user"] = user.email
-        session["lang"] = session.get("lang","en")
-        return redirect("/upload")
-
-    return render_template("error.html", message="Invalid Email or Password")
-
-# ---------------- REGISTER ----------------
-@app.route("/register", methods=["GET","POST"])
-def register():
-    if request.method == "POST":
-        email = request.form.get("email")
-
-        if User.query.filter_by(email=email).first():
-            return render_template("error.html", message="User already exists")
-
-        db.session.add(User(
-            name=request.form.get("name"),
-            email=email,
-            password=generate_password_hash(request.form.get("password"))
-        ))
-        db.session.commit()
-
-        return redirect("/login")
-
-    return render_template("register.html")
-
+@app.route("/register", methods=["GET", "POST"])
 @app.route("/register_user", methods=["POST"])
-def register_user():
-    return register()
-
-# ---------------- FORGOT PASSWORD ----------------
 @app.route("/forgot_password")
-def forgot_password():
-    return render_template("forgot_password.html")
-
 @app.route("/reset_password", methods=["POST"])
-def reset_password():
-    email = request.form.get("email")
-    new_password = request.form.get("password")
-
-    user = User.query.filter_by(email=email).first()
-
-    if not user:
-        return render_template("error.html", message="User not found")
-
-    user.password = generate_password_hash(new_password)
-    db.session.commit()
-
-    return redirect("/login")
+def authentication_disabled():
+    return redirect("/upload")
 
 # ---------------- PROFILE ----------------
 @app.route("/profile")
-def profile():
-    if "user" not in session:
-        return redirect("/login")
-
-    user = User.query.filter_by(email=session["user"]).first()
-    return render_template("profile.html", user=user)
-
 @app.route("/update_profile", methods=["POST"])
-def update_profile():
-    if "user" not in session:
-        return redirect("/login")
+def profile_disabled():
+    return redirect("/upload")
 
-    user = User.query.filter_by(email=session["user"]).first()
-
-    name = request.form.get("name")
-    new_email = request.form.get("email")
-    password = request.form.get("password")
-
-    user.name = name
-
-    if new_email != user.email:
-        if User.query.filter_by(email=new_email).first():
-            return render_template("error.html", message="Email already exists")
-        user.email = new_email
-
-    if password and password.strip():
-        user.password = generate_password_hash(password)
-
-    db.session.commit()
-    session["user"] = user.email
-
-    return redirect(url_for("profile"))
-
-# ---------------- LOGOUT ----------------
+# ---------------- NEW ANONYMOUS WORKSPACE ----------------
 @app.route("/logout")
-def logout():
+def new_workspace():
     session.clear()
-    return redirect("/login")
+    return redirect("/upload")
 
 # ---------------- LANGUAGE ----------------
 @app.route("/set_language/<lang>")
@@ -193,37 +173,66 @@ def set_language(lang):
 # ---------------- UPLOAD ----------------
 @app.route("/upload")
 def upload():
-    if "user" not in session:
-        return redirect("/login")
     return render_template("upload.html", text=get_text())
 
 # ---------------- PREDICT ----------------
 @app.route("/predict", methods=["POST"])
 def predict():
-    if "user" not in session:
-        return redirect("/login")
-
     file = request.files.get("image")
     if not file or file.filename == "":
         return redirect("/upload")
 
-    os.makedirs("uploads", exist_ok=True)
-    file.save(os.path.join("uploads", file.filename))
+    filename = secure_filename(file.filename)
+    if not filename or "." not in filename:
+        return render_template("error.html", message="Please upload a valid PNG, JPG, or JPEG image"), 400
+    if filename.rsplit(".", 1)[1].lower() not in {"png", "jpg", "jpeg"}:
+        return render_template("error.html", message="Please upload a PNG, JPG, or JPEG image"), 400
 
-    disease = "Leafsmut"
-    confidence = 98.5
+    try:
+        interpreter, input_details, output_details, class_names = load_classifier()
+    except ModelUnavailable as exc:
+        return render_template("model_unavailable.html", message=str(exc)), 503
+
+    try:
+        import numpy as np
+        from PIL import Image, UnidentifiedImageError
+
+        image = Image.open(file.stream).convert("RGB").resize((224, 224))
+        pixels = np.asarray(image, dtype=np.float32)
+        input_tensor = np.expand_dims(pixels, axis=0).astype(input_details["dtype"])
+        interpreter.set_tensor(input_details["index"], input_tensor)
+        interpreter.invoke()
+        scores = interpreter.get_tensor(output_details["index"])[0]
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return render_template(
+            "error.html", message="The selected file could not be read as an image. Please try another JPG or PNG."
+        ), 400
+    except Exception:
+        app.logger.exception("Classifier inference failed")
+        return render_template(
+            "error.html", message="The classifier could not process this image. Please try another image."
+        ), 500
+
+    best_index = int(np.argmax(scores))
+    disease = class_names[best_index]
+    confidence = round(float(scores[best_index]) * 100, 2)
+
+    # Vercel's deployment directory is read-only; write uploads only to /tmp.
+    upload_folder = app.config["UPLOAD_FOLDER"]
+    os.makedirs(upload_folder, exist_ok=True)
+    file.stream.seek(0)
+    file.save(os.path.join(upload_folder, filename))
 
     db.session.add(Prediction(
-        user_email=session["user"],
+        user_email=current_visitor_id(),
         disease=disease,
         confidence=confidence,
-        image=file.filename,
+        image=filename,
         date=datetime.now().strftime("%d-%m-%Y %H:%M")
     ))
     db.session.commit()
 
-    session["result"] = {"disease": disease, "confidence": confidence, "image": file.filename}
-
+    session["result"] = {"disease": disease, "confidence": confidence, "image": filename}
     return redirect("/result")
 
 # ---------------- RESULT ----------------
@@ -247,32 +256,27 @@ def result():
 # ---------------- DASHBOARD ----------------
 @app.route("/dashboard")
 def dashboard():
-    if "user" not in session:
-        return redirect("/login")
-
     lang = session.get("lang","en")
-    predictions = Prediction.query.filter_by(user_email=session["user"]).all()
+    predictions = Prediction.query.filter_by(user_email=current_visitor_id()).all()
 
     for p in predictions:
         p.disease_name = disease_translations.get(p.disease, {}).get(lang, p.disease)
 
     return render_template("dashboard.html",
         data=predictions,
-        feedbacks=Feedback.query.filter_by(user_email=session["user"]).all(),
+        feedbacks=Feedback.query.filter_by(user_email=current_visitor_id()).all(),
         text=get_text()
     )
 
 # ---------------- FEEDBACK ----------------
 @app.route("/feedback")
 def feedback():
-    if "user" not in session:
-        return redirect("/login")
     return render_template("feedback.html", text=get_text())
 
 @app.route("/submit_feedback", methods=["POST"])
 def submit_feedback():
     db.session.add(Feedback(
-        user_email=session["user"],
+        user_email=current_visitor_id(),
         comment=request.form.get("comment"),
         rating=int(request.form.get("rating", 5)),
         date=datetime.now().strftime("%d-%m-%Y %H:%M")
@@ -284,7 +288,7 @@ def submit_feedback():
 # ---------------- FILE ----------------
 @app.route("/uploads/<filename>")
 def uploaded_file(filename):
-    return send_from_directory("uploads", filename)
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 # ---------------- RUN ----------------
 if __name__ == "__main__":

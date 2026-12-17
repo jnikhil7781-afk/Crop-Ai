@@ -86,9 +86,9 @@
 
     <div class="nav-right">
 
-        <span>{{ session.get('user') }}</span>
+        <span>Anonymous session</span>
 
-        <!-- ✅ FIXED LANGUAGE DROPDOWN -->
+        <!-- Language selector -->
         <select onchange="location = this.value;" class="lang-select">
             <option value="/set_language/en" {% if session.get('lang','en')=='en' %}selected{% endif %}>English</option>
             <option value="/set_language/te" {% if session.get('lang')=='te' %}selected{% endif %}>తెలుగు</option>
@@ -99,13 +99,6 @@
             {{ text.get('dashboard','Dashboard') }}
         </a>
 
-        <a href="/profile" class="nav-btn">
-            {{ text.get('profile','Profile') }}
-        </a>
-
-        <a href="/logout" class="nav-btn">
-            {{ text.get('logout','Logout') }}
-        </a>
 
     </div>
 

@@ -22,7 +22,7 @@ Farmers and users can upload crop leaf images, and the system predicts the type 
 
 | # | Feature | Description |
 |---|---------|-------------|
-| 1 | 👤 User Authentication | Secure user registration and login system |
+| 1 | 👤 Anonymous Access | Use the app without registration or login |
 | 2 | 🌍 Multi-language Support | Interface available in English, Telugu, and Hindi |
 | 3 | 📷 Image Upload | Upload crop leaf images for instant analysis |
 | 4 | 🤖 AI Disease Detection | CNN-based disease classification from leaf images |
@@ -64,7 +64,8 @@ Crop-Disease-Prediction/
 │   └── users.db               # User login database
 │
 ├── model/
-│   └── crop_model.h5          # Trained CNN model (Keras)
+│   ├── crop_model.tflite      # Trained classifier for Vercel inference
+│   └── class_names.json       # Output labels in model order
 │
 ├── static/
 │   ├── css/
@@ -90,11 +91,7 @@ Crop-Disease-Prediction/
 
 ## 📊 Dataset
 
-The model was trained using the **Rice Plant Diseases Dataset** available on Kaggle:
-
-🔗 [Rice Plant Diseases Dataset](https://www.kaggle.com/datasets/jay7080dev/rice-plant-diseases-dataset)
-
-The dataset contains labeled images of rice plant leaves across multiple disease categories used to train the deep learning model.
+Training images are not included in this repository. Supply a properly licensed rice-leaf dataset before training. The expected structure is one directory per class, for example `dataset/Bacterialblight/`, `dataset/Brownspot/`, and `dataset/Leafsmut/`, each containing labeled JPG/PNG images. Keep a separate independent test set where possible; validation accuracy alone is not a guarantee of field accuracy.
 
 ---
 
@@ -129,6 +126,17 @@ venv\Scripts\activate           # Windows
 pip install -r requirements.txt
 ```
 
+### Train a model
+
+Install the separate training dependencies and provide the labeled class-folder dataset described above:
+
+```bash
+pip install -r requirements-train.txt
+python train_model.py --dataset dataset --epochs 20
+```
+
+Training uses a stratified holdout split, ImageNet MobileNetV2 transfer learning, augmentation, early stopping, and reports validation accuracy, per-class precision/recall, and a confusion matrix. Review the metrics; do not treat training/validation accuracy as a promise of field performance. The generated `model/crop_model.tflite` and `model/class_names.json` must be included in the Vercel deployment for predictions to run. The app intentionally reports that the classifier is unavailable rather than inventing a result when those files are absent.
+
 ---
 
 ## ▶️ Run the Application
@@ -148,33 +156,19 @@ http://127.0.0.1:5000/
 ## 📸 How It Works
 
 ```
-Step 1 → User registers or logs in to the system
-Step 2 → User selects their preferred language (English / Telugu / Hindi)
-Step 3 → User uploads a crop leaf image
-Step 4 → The AI model preprocesses and analyzes the image
-Step 5 → CNN predicts the crop disease class
-Step 6 → Results display the disease name, confidence score & solutions
-Step 7 → User can optionally submit feedback
+Step 1 → User opens the app directly (no login required)
+Step 2 → User selects a preferred language (English / Telugu / Hindi)
+Step 3 → User uploads a rice-leaf image
+Step 4 → The deployed classifier analyzes the image
+Step 5 → Results show the predicted class and model score, when a trained model is installed
+Step 6 → User can optionally submit feedback
 ```
 
 ---
 
 ## 🧠 AI Model
 
-The system uses a **Convolutional Neural Network (CNN)** trained on the rice plant disease dataset.
-
-- **Model file:** `model/crop_model.h5`
-- **Framework:** TensorFlow / Keras
-- **Input:** RGB crop leaf image
-- **Output:** Disease class label + confidence score
-
-### Diseases Currently Supported
-
-| # | Disease          | Description                            |
-|---|------------------|----------------------------------------|
-| 1 | Bacterial Blight | Water-soaked lesions along leaf edges  |
-| 2 | Brown Spot       | Oval brown spots scattered on leaves   |
-| 3 | Leaf Smut        | Angular black or powdery leaf patches  |
+The training pipeline is prepared to fine-tune MobileNetV2 and export a TensorFlow Lite model for lightweight Vercel inference. **No trained weights or dataset are currently included**, so the live app will show a clear “classifier not ready” message instead of returning a guessed disease. Supported classes are determined by the supplied training folders and saved in `model/class_names.json`. A confidence score is the model's softmax score, not a clinically or agronomically calibrated certainty.
 
 ---
 
