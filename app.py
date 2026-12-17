@@ -5,10 +5,14 @@ from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-app.secret_key = "agripredicts"
+app.secret_key = os.environ.get("SECRET_KEY", "agripredicts")
 
-# ---------------- DATABASE ----------------
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///users.db'
+# Vercel's filesystem is read-only except for /tmp. SQLite data stored there is
+# temporary; use a managed database for persistent production accounts.
+database_uri = os.environ.get("DATABASE_URL")
+if not database_uri:
+    database_uri = "sqlite:////tmp/crop-ai-users.db" if os.environ.get("VERCEL") else "sqlite:///users.db"
+app.config['SQLALCHEMY_DATABASE_URI'] = database_uri
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
 

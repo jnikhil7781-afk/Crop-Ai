@@ -1,6 +1,2 @@
-flask
-tensorflow
-keras
-numpy
-pillow
-opencv-python
+Flask>=3.0,<4.0
+Flask-SQLAlchemy>=3.1,<4.0
