@@ -138,6 +138,7 @@ def classify_with_openrouter(file):
         ]}],
         "temperature": 0.1,
         "max_tokens": 300,
+        "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -159,16 +160,38 @@ def classify_with_openrouter(file):
         content = content.strip()
         if content.startswith("```"):
             content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        parsed = json.loads(content)
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            # Some vision providers ignore JSON mode. Return an explicit uncertain
+            # result with their text rather than failing the entire upload.
+            parsed = {
+                "condition": "Unable to assess reliably",
+                "visual_signs": content or "The vision model returned an empty response.",
+                "confidence_level": "uncertain",
+            }
         condition = str(parsed.get("condition", "Unable to assess")).strip()[:100]
         signs = str(parsed.get("visual_signs", "No clear visual signs were returned.")).strip()[:500]
         confidence = str(parsed.get("confidence_level", "uncertain")).strip()[:40]
         if not condition:
             condition = "Unable to assess"
         return condition, signs, confidence
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except urllib.error.HTTPError as exc:
+        app.logger.warning("Vision provider returned HTTP %s", exc.code)
+        if exc.code in (401, 403):
+            message = "The vision API rejected its configured key. Check the OpenRouter key in Vercel settings."
+        elif exc.code == 402:
+            message = "The vision API account has insufficient credits. Check OpenRouter billing."
+        elif exc.code == 429:
+            message = "The vision API is rate-limited. Wait briefly and try again."
+        elif exc.code in (400, 404):
+            message = "The configured vision model rejected this request. Check the OPENROUTER_MODEL setting."
+        else:
+            message = "The vision provider is temporarily unavailable. Please try again later."
+        raise RuntimeError(message) from exc
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as exc:
         app.logger.warning("Vision provider request failed (%s)", type(exc).__name__)
-        raise RuntimeError("The image screening service could not return a usable result. Please try again later.") from exc
+        raise RuntimeError("The vision provider could not complete the image screening. Please try again later.") from exc
 
 # ---------------- TRANSLATIONS ----------------
 translations = {
