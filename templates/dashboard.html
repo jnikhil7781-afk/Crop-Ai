@@ -101,7 +101,7 @@ img{
 
     <div class="nav-right">
 
-        <span>{{ session.get('user') }}</span>
+        <span>Anonymous session</span>
 
         <!-- 🌐 LANGUAGE -->
         <select onchange="location = this.value;" class="lang-select">
@@ -114,9 +114,6 @@ img{
             {{ text.get('title_upload','Upload') }}
         </a>
 
-        <a href="/logout" class="nav-btn">
-            {{ text.get('logout','Logout') }}
-        </a>
 
     </div>
 

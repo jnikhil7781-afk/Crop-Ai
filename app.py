@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, redirect, send_from_directory, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 import os
+import secrets
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -62,6 +63,15 @@ class Feedback(db.Model):
 with app.app_context():
     db.create_all()
 
+@app.before_request
+def start_anonymous_session():
+    # Give each browser a private, unguessable workspace without requiring login.
+    session.setdefault("visitor_id", secrets.token_urlsafe(24))
+
+
+def current_visitor_id():
+    return session.get("visitor_id", "guest")
+
 # ---------------- TRANSLATIONS ----------------
 translations = {
     "en":{
@@ -100,110 +110,29 @@ def get_text():
 # ---------------- HOME ----------------
 @app.route("/")
 def home():
-    return redirect("/login")
+    return redirect("/upload")
 
-# ---------------- LOGIN ----------------
-@app.route("/login")
-def login():
-    if "user" in session:
-        return redirect("/upload")
-    return render_template("login.html")
-
+# Compatibility routes now go straight into the app; no account is required.
+@app.route("/login", methods=["GET", "POST"])
 @app.route("/login_user", methods=["POST"])
-def login_user():
-    user = User.query.filter_by(email=request.form.get("email")).first()
-
-    if user and check_password_hash(user.password, request.form.get("password")):
-        session["user"] = user.email
-        session["lang"] = session.get("lang","en")
-        return redirect("/upload")
-
-    return render_template("error.html", message="Invalid Email or Password")
-
-# ---------------- REGISTER ----------------
-@app.route("/register", methods=["GET","POST"])
-def register():
-    if request.method == "POST":
-        email = request.form.get("email")
-
-        if User.query.filter_by(email=email).first():
-            return render_template("error.html", message="User already exists")
-
-        db.session.add(User(
-            name=request.form.get("name"),
-            email=email,
-            password=generate_password_hash(request.form.get("password"))
-        ))
-        db.session.commit()
-
-        return redirect("/login")
-
-    return render_template("register.html")
-
+@app.route("/register", methods=["GET", "POST"])
 @app.route("/register_user", methods=["POST"])
-def register_user():
-    return register()
-
-# ---------------- FORGOT PASSWORD ----------------
 @app.route("/forgot_password")
-def forgot_password():
-    return render_template("forgot_password.html")
-
 @app.route("/reset_password", methods=["POST"])
-def reset_password():
-    email = request.form.get("email")
-    new_password = request.form.get("password")
-
-    user = User.query.filter_by(email=email).first()
-
-    if not user:
-        return render_template("error.html", message="User not found")
-
-    user.password = generate_password_hash(new_password)
-    db.session.commit()
-
-    return redirect("/login")
+def authentication_disabled():
+    return redirect("/upload")
 
 # ---------------- PROFILE ----------------
 @app.route("/profile")
-def profile():
-    if "user" not in session:
-        return redirect("/login")
-
-    user = User.query.filter_by(email=session["user"]).first()
-    return render_template("profile.html", user=user)
-
 @app.route("/update_profile", methods=["POST"])
-def update_profile():
-    if "user" not in session:
-        return redirect("/login")
+def profile_disabled():
+    return redirect("/upload")
 
-    user = User.query.filter_by(email=session["user"]).first()
-
-    name = request.form.get("name")
-    new_email = request.form.get("email")
-    password = request.form.get("password")
-
-    user.name = name
-
-    if new_email != user.email:
-        if User.query.filter_by(email=new_email).first():
-            return render_template("error.html", message="Email already exists")
-        user.email = new_email
-
-    if password and password.strip():
-        user.password = generate_password_hash(password)
-
-    db.session.commit()
-    session["user"] = user.email
-
-    return redirect(url_for("profile"))
-
-# ---------------- LOGOUT ----------------
+# ---------------- NEW ANONYMOUS WORKSPACE ----------------
 @app.route("/logout")
-def logout():
+def new_workspace():
     session.clear()
-    return redirect("/login")
+    return redirect("/upload")
 
 # ---------------- LANGUAGE ----------------
 @app.route("/set_language/<lang>")
@@ -214,16 +143,11 @@ def set_language(lang):
 # ---------------- UPLOAD ----------------
 @app.route("/upload")
 def upload():
-    if "user" not in session:
-        return redirect("/login")
     return render_template("upload.html", text=get_text())
 
 # ---------------- PREDICT ----------------
 @app.route("/predict", methods=["POST"])
 def predict():
-    if "user" not in session:
-        return redirect("/login")
-
     file = request.files.get("image")
     if not file or file.filename == "":
         return redirect("/upload")
@@ -243,7 +167,7 @@ def predict():
     confidence = 98.5
 
     db.session.add(Prediction(
-        user_email=session["user"],
+        user_email=current_visitor_id(),
         disease=disease,
         confidence=confidence,
         image=filename,
@@ -276,32 +200,27 @@ def result():
 # ---------------- DASHBOARD ----------------
 @app.route("/dashboard")
 def dashboard():
-    if "user" not in session:
-        return redirect("/login")
-
     lang = session.get("lang","en")
-    predictions = Prediction.query.filter_by(user_email=session["user"]).all()
+    predictions = Prediction.query.filter_by(user_email=current_visitor_id()).all()
 
     for p in predictions:
         p.disease_name = disease_translations.get(p.disease, {}).get(lang, p.disease)
 
     return render_template("dashboard.html",
         data=predictions,
-        feedbacks=Feedback.query.filter_by(user_email=session["user"]).all(),
+        feedbacks=Feedback.query.filter_by(user_email=current_visitor_id()).all(),
         text=get_text()
     )
 
 # ---------------- FEEDBACK ----------------
 @app.route("/feedback")
 def feedback():
-    if "user" not in session:
-        return redirect("/login")
     return render_template("feedback.html", text=get_text())
 
 @app.route("/submit_feedback", methods=["POST"])
 def submit_feedback():
     db.session.add(Feedback(
-        user_email=session["user"],
+        user_email=current_visitor_id(),
         comment=request.form.get("comment"),
         rating=int(request.form.get("rating", 5)),
         date=datetime.now().strftime("%d-%m-%Y %H:%M")
