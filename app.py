@@ -7,6 +7,21 @@ from werkzeug.security import generate_password_hash, check_password_hash
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "agripredicts")
 
+class VercelPathMiddleware:
+    """Restore the requested URL path after Vercel's function rewrite."""
+    def __init__(self, application):
+        self.application = application
+
+    def __call__(self, environ, start_response):
+        from urllib.parse import parse_qs
+
+        original_path = parse_qs(environ.get("QUERY_STRING", "")).get("__vercel_path", [None])[0]
+        if original_path and original_path.startswith("/"):
+            environ["PATH_INFO"] = original_path
+        return self.application(environ, start_response)
+
+app.wsgi_app = VercelPathMiddleware(app.wsgi_app)
+
 # Vercel's filesystem is read-only except for /tmp. SQLite data stored there is
 # temporary; use a managed database for persistent production accounts.
 database_uri = os.environ.get("DATABASE_URL")
